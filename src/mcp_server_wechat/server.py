@@ -8,6 +8,7 @@ import os
 import sys
 import json
 from pathlib import Path
+from datetime import datetime
 from typing import Literal, Optional, Union, Dict, Any
 from pydantic import BaseModel, Field, model_validator
 from fastmcp import FastMCP
@@ -231,6 +232,130 @@ class GetPublicArticleContentInput(BaseModel):
                 print(f"JSON解析失败: {e}, 原始数据: {data}")
                 pass
         return data
+
+
+class ExtractWechatArticleInput(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    article_url: str = Field(
+        description="微信公众号文章URL，通常是 mp.weixin.qq.com/s/xxx",
+        default="",
+        examples=["https://mp.weixin.qq.com/s/abcdefghijk"]
+    )
+
+    include_images: bool = Field(
+        default=True,
+        description="是否包含图片链接"
+    )
+
+    include_metadata: bool = Field(
+        default=True,
+        description="是否包含元数据信息"
+    )
+
+    output_format: Literal["markdown", "json"] = Field(
+        default="markdown",
+        description="输出格式，第一阶段只支持 markdown"
+    )
+
+    @model_validator(mode='before')
+    @classmethod
+    def parse_json_string(cls, data: Any) -> Any:
+        if isinstance(data, str):
+            try:
+                parsed = json.loads(data)
+                return parsed
+            except json.JSONDecodeError:
+                pass
+        return data
+
+
+def _validate_wechat_url(article_url: str) -> tuple:
+    """验证微信文章URL格式，返回 (is_valid, error_code, error_message)"""
+    if not article_url or not article_url.strip():
+        return False, "INVALID_URL", "article_url 为空"
+    stripped = article_url.strip()
+    if "mp.weixin.qq.com" not in stripped:
+        return False, "INVALID_URL", "不是有效的微信公众号文章链接，需要包含 mp.weixin.qq.com"
+    if not stripped.startswith("https://mp.weixin.qq.com/s/"):
+        return False, "INVALID_URL", "链接格式不正确，需要以 https://mp.weixin.qq.com/s/ 开头"
+    return True, "", ""
+
+
+def _build_markdown_content(article: dict, article_url: str, include_images: bool = True) -> str:
+    """构建带 frontmatter 的 Markdown 正文"""
+    title = (article.get("title") or "").strip()
+    author = (article.get("author") or "").strip()
+    publish_time = (article.get("publish_time") or "").strip()
+    content_text = article.get("content") or ""
+    images = article.get("images") or []
+    created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    lines = ["---"]
+    lines.append(f'title: "{title}"')
+    lines.append('source: "微信公众号"')
+    lines.append(f'account: "{author}"')
+    lines.append(f'author: "{author}"')
+    lines.append(f'publish_time: "{publish_time}"')
+    lines.append(f'original_url: "{article_url}"')
+    lines.append(f'created_at: "{created_at}"')
+    lines.append("---")
+    lines.append("")
+    lines.append(f"# {title}")
+    lines.append("")
+    lines.append(f"> 来源：{author}  ")
+    lines.append(f"> 作者：{author}  ")
+    lines.append(f"> 发布时间：{publish_time}  ")
+    lines.append(f"> 原文链接：{article_url}  ")
+    lines.append("")
+    lines.append(content_text)
+
+    if images:
+        lines.append("")
+        lines.append("## 图片")
+        lines.append("")
+        for i, img_url in enumerate(images, 1):
+            lines.append(f"![图片{i}]({img_url})")
+            lines.append("")
+
+    return "\n".join(lines)
+
+
+def _error_response(article_url: str, error_code: str, error_message: str) -> str:
+    """构建结构化错误响应"""
+    return json.dumps({
+        "status": "failed",
+        "article_url": article_url or "",
+        "title": "",
+        "account_name": "",
+        "author": "",
+        "publish_time": "",
+        "content_markdown": "",
+        "content_text": "",
+        "images": [],
+        "summary": "",
+        "tags_suggestion": [],
+        "error_code": error_code,
+        "error_message": error_message,
+        "raw_length": 0,
+        "markdown_length": 0
+    }, ensure_ascii=False)
+
+
+def _map_exception_to_error(e: Exception) -> tuple:
+    """将异常映射为 error_code 和 error_message"""
+    msg = str(e)
+    if "URL" in msg and ("格式" in msg or "链接" in msg or "无效" in msg):
+        return "INVALID_URL", msg
+    if "antiparse" in msg.lower() or "反爬" in msg or "block" in msg.lower():
+        return "ANTI_CRAWL_BLOCKED", "疑似触发微信反爬机制，请稍后重试"
+    if "timeout" in msg.lower() or "超时" in msg:
+        return "TIMEOUT", f"请求超时：{msg}"
+    if "parse" in msg.lower() or "解析" in msg:
+        return "PARSE_FAILED", f"页面解析失败：{msg}"
+    if "connect" in msg.lower() or "network" in msg.lower() or "fetch" in msg.lower() or "请求" in msg:
+        return "FETCH_FAILED", f"网络请求失败：{msg}"
+    return "UNKNOWN_ERROR", f"未知错误：{msg}"
 
 
 # 工具实现
@@ -567,6 +692,86 @@ async def get_public_article_content(input: GetPublicArticleContentInput) -> str
 - 使用 search_public_articles 获取文章摘要
 - 手动访问文章链接获取内容
 - 联系文章作者获取授权""")
+
+
+@mcp.tool(
+    annotations={
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True
+    }
+)
+async def extract_wechat_article_to_markdown(
+    input: ExtractWechatArticleInput
+) -> str:
+    """
+    抓取公众号文章并输出结构化 Markdown。
+
+    此工具获取公开微信公众号文章，提取正文、元数据、图片，
+    输出带 YAML Frontmatter 的 Markdown 和结构化 JSON。
+
+    与 get_public_article_content 的区别：
+    - 返回结构化 JSON（含 content_markdown、content_text、元数据）
+    - 不经过 format_article_content / truncate_response 截断
+    - 统一错误处理，失败也返回结构化 JSON
+
+    Args:
+        article_url: 微信公众号文章URL
+        include_images: 是否包含图片链接
+        include_metadata: 是否包含元数据信息
+        output_format: 输出格式（markdown / json）
+
+    Returns:
+        结构化 JSON，包含 content_markdown、content_text、元数据等
+    """
+    article_url = input.article_url.strip()
+
+    # URL 验证
+    is_valid, error_code, error_message = _validate_wechat_url(article_url)
+    if not is_valid:
+        return _error_response(article_url, error_code, error_message)
+
+    try:
+        article = await search_client.get_article_content(article_url)
+
+        if not article:
+            return _error_response(
+                article_url, "PARSE_FAILED",
+                "无法解析文章内容，页面可能为空或结构已变更"
+            )
+
+        title = (article.get("title") or "").strip()
+        author = (article.get("author") or "").strip()
+        publish_time = (article.get("publish_time") or "").strip()
+        content_text = article.get("content") or ""
+        images = article.get("images") or []
+
+        content_markdown = _build_markdown_content(article, article_url, input.include_images)
+
+        result = {
+            "status": "success",
+            "article_url": article_url,
+            "title": title,
+            "account_name": author,
+            "author": author,
+            "publish_time": publish_time,
+            "content_markdown": content_markdown,
+            "content_text": content_text,
+            "images": images if input.include_images else [],
+            "summary": "",
+            "tags_suggestion": [],
+            "error_code": "",
+            "error_message": "",
+            "raw_length": len(content_text),
+            "markdown_length": len(content_markdown)
+        }
+
+        return json.dumps(result, ensure_ascii=False)
+
+    except Exception as e:
+        error_code, error_message = _map_exception_to_error(e)
+        return _error_response(article_url, error_code, error_message)
 
 
 def main():
