@@ -7,6 +7,7 @@
 import os
 import sys
 import json
+import hashlib
 from pathlib import Path
 from datetime import datetime
 from typing import Literal, Optional, Union, Dict, Any
@@ -258,6 +259,16 @@ class ExtractWechatArticleInput(BaseModel):
         description="输出格式，第一阶段只支持 markdown"
     )
 
+    write_to_file: bool = Field(
+        default=True,
+        description="是否将 content_markdown 写入 /tmp 文件"
+    )
+
+    output_path: str = Field(
+        default="",
+        description="可选文件路径。为空时自动生成 /tmp 下唯一文件名。非空时仅允许写入 /tmp 目录"
+    )
+
     @model_validator(mode='before')
     @classmethod
     def parse_json_string(cls, data: Any) -> Any:
@@ -338,7 +349,13 @@ def _error_response(article_url: str, error_code: str, error_message: str) -> st
         "error_code": error_code,
         "error_message": error_message,
         "raw_length": 0,
-        "markdown_length": 0
+        "markdown_length": 0,
+        "write_to_file": False,
+        "original_backup_file": "",
+        "sha256": "",
+        "file_size": 0,
+        "content_for_model": "",
+        "content_for_model_status": "empty"
     }, ensure_ascii=False)
 
 
@@ -356,6 +373,37 @@ def _map_exception_to_error(e: Exception) -> tuple:
     if "connect" in msg.lower() or "network" in msg.lower() or "fetch" in msg.lower() or "请求" in msg:
         return "FETCH_FAILED", f"网络请求失败：{msg}"
     return "UNKNOWN_ERROR", f"未知错误：{msg}"
+
+
+def _safe_tmp_path(output_path: str, article_url: str) -> tuple:
+    """安全生成 /tmp 文件路径，返回 (path, error_code, error_message)"""
+    tmp_root = Path("/tmp").resolve()
+
+    if not output_path:
+        url_hash = hashlib.sha256(article_url.encode("utf-8")).hexdigest()[:12]
+        generated = f"/tmp/obsidian-original-wechat-{url_hash}.md"
+        return Path(generated), "", ""
+
+    path = Path(output_path).expanduser().resolve()
+
+    if path != tmp_root and tmp_root not in path.parents:
+        return None, "INVALID_OUTPUT_PATH", "output_path 只允许写入 /tmp 目录。"
+
+    return path, "", ""
+
+
+def _write_content_to_file(content: str, path: Path) -> tuple:
+    """将内容写入文件，返回 (success, error_code, error_message, sha256_hex, file_size)"""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        encoded = content.encode("utf-8")
+        path.write_bytes(encoded)
+        sha = hashlib.sha256(encoded).hexdigest()
+        return True, "", "", sha, len(encoded)
+    except PermissionError:
+        return False, "WRITE_FAILED", f"无写入权限：{path}", "", 0
+    except OSError as e:
+        return False, "WRITE_FAILED", f"文件写入失败：{e}", "", 0
 
 
 # 工具实现
@@ -768,6 +816,33 @@ async def extract_wechat_article_to_markdown(
 
         content_markdown = _build_markdown_content(article, article_url, input.include_images)
 
+        # P1：写文件逻辑
+        original_backup_file = ""
+        sha256_hex = ""
+        file_size = 0
+        write_to_file = input.write_to_file
+
+        if write_to_file:
+            if not content_markdown.strip():
+                return _error_response(
+                    article_url, "EMPTY_MARKDOWN",
+                    "content_markdown 为空，无法写入文件"
+                )
+
+            out_path, path_err_code, path_err_msg = _safe_tmp_path(
+                input.output_path, article_url
+            )
+            if path_err_code:
+                return _error_response(article_url, path_err_code, path_err_msg)
+
+            ok, write_err_code, write_err_msg, sha256_hex, file_size = _write_content_to_file(
+                content_markdown, out_path
+            )
+            if not ok:
+                return _error_response(article_url, write_err_code, write_err_msg)
+
+            original_backup_file = str(out_path)
+
         result = {
             "status": "success",
             "article_url": article_url,
@@ -783,7 +858,13 @@ async def extract_wechat_article_to_markdown(
             "error_code": "",
             "error_message": "",
             "raw_length": len(content_text),
-            "markdown_length": len(content_markdown)
+            "markdown_length": len(content_markdown),
+            "write_to_file": write_to_file,
+            "original_backup_file": original_backup_file,
+            "sha256": sha256_hex,
+            "file_size": file_size,
+            "content_for_model": content_text,
+            "content_for_model_status": "full" if content_text else "empty"
         }
 
         return json.dumps(result, ensure_ascii=False)
