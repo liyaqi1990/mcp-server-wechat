@@ -310,7 +310,7 @@ def _build_markdown_content(article: dict, article_url: str, include_images: boo
     lines.append("")
     lines.append(content_text)
 
-    if images:
+    if include_images and images:
         lines.append("")
         lines.append("## 图片")
         lines.append("")
@@ -732,6 +732,13 @@ async def extract_wechat_article_to_markdown(
     if not is_valid:
         return _error_response(article_url, error_code, error_message)
 
+    # output_format 验证（P0 只支持 markdown）
+    if input.output_format != "markdown":
+        return _error_response(
+            article_url, "UNSUPPORTED_FORMAT",
+            "当前仅支持 markdown 输出格式，output_format 请传 \"markdown\""
+        )
+
     try:
         article = await search_client.get_article_content(article_url)
 
@@ -746,6 +753,18 @@ async def extract_wechat_article_to_markdown(
         publish_time = (article.get("publish_time") or "").strip()
         content_text = article.get("content") or ""
         images = article.get("images") or []
+
+        # 检测内容为空或解析失败
+        if not content_text.strip():
+            return _error_response(
+                article_url, "EMPTY_CONTENT",
+                "文章正文为空，可能页面结构已变更或内容被隐藏"
+            )
+        if content_text.strip() == "无法获取文章内容":
+            return _error_response(
+                article_url, "PARSE_FAILED",
+                "文章正文解析失败，无法从页面提取有效内容"
+            )
 
         content_markdown = _build_markdown_content(article, article_url, input.include_images)
 
