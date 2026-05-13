@@ -846,6 +846,7 @@ async def extract_wechat_article_to_markdown(
         result = {
             "status": "success",
             "article_url": article_url,
+            "source_type": "wechat",
             "title": title,
             "account_name": author,
             "author": author,
