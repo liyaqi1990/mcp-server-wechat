@@ -336,7 +336,7 @@ def _build_inline_markdown_from_html(content_html: str, images: list) -> tuple:
             if any(x in low for x in ("tracking", "spacer", "1x1", "px.png")):
                 return
             if src in seen_urls:
-                pass
+                return
             seen_urls.add(src)
             img_index += 1
             blocks.append(f"![图片{img_index}]({src})")
@@ -425,6 +425,8 @@ def _build_markdown_content(article: dict, article_url: str, include_images: boo
         if md_body.strip():
             body = md_body
             image_render_mode = mode
+        elif mode == "fallback":
+            image_render_mode = "fallback"
 
     if not include_images:
         body = content_text
