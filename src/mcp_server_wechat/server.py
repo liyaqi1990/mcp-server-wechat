@@ -293,14 +293,142 @@ def _validate_wechat_url(article_url: str) -> tuple:
     return True, "", ""
 
 
-def _build_markdown_content(article: dict, article_url: str, include_images: bool = True) -> str:
-    """构建带 frontmatter 的 Markdown 正文"""
+def _build_inline_markdown_from_html(content_html: str, images: list) -> tuple:
+    """
+    将微信正文 HTML 按 DOM 顺序转为 Markdown，图片原位插入。
+
+    返回 (markdown_body, mode)。
+    """
+    from bs4 import BeautifulSoup
+
+    img_index = 0
+    seen_urls: set = set()
+    blocks: list[str] = []
+
+    def process_node(node) -> None:
+        nonlocal img_index
+        if isinstance(node, str):
+            text = node.strip()
+            if text:
+                blocks.append(text)
+            return
+
+        name = node.name
+        if name is None:
+            if node.string and node.string.strip():
+                blocks.append(node.string.strip())
+            return
+
+        if name in ("script", "style"):
+            return
+
+        if name == "br":
+            blocks.append("")
+            return
+
+        if name == "img":
+            src = node.get("data-src") or node.get("data-original") or node.get("src") or ""
+            if not src:
+                return
+            if "base64" in src:
+                return
+            low = src.lower()
+            if any(x in low for x in ("tracking", "spacer", "1x1", "px.png")):
+                return
+            if src in seen_urls:
+                pass
+            seen_urls.add(src)
+            img_index += 1
+            blocks.append(f"![图片{img_index}]({src})")
+            return
+
+        if name in ("blockquote",):
+            child_blocks: list[str] = []
+            for child in node.children:
+                if isinstance(child, str):
+                    t = child.strip()
+                    if t:
+                        child_blocks.append(t)
+                elif child.name not in ("script", "style"):
+                    for cc in child.children:
+                        t = "".join(c.strip() for c in cc.strings if c.strip()) if cc.strings else ""
+                        if t:
+                            child_blocks.append(t)
+            if child_blocks:
+                for cb in child_blocks:
+                    blocks.append(f"> {cb}")
+            return
+
+        if name in ("p", "div", "section", "h1", "h2", "h3", "h4", "h5", "h6", "li", "ul", "ol", "pre", "code", "figure", "figcaption", "span", "em", "strong", "b", "i", "u", "a", "td", "th", "tr", "table", "tbody", "thead", "dl", "dt", "dd"):
+            for child in node.children:
+                process_node(child)
+            if name in ("p", "div", "section", "h1", "h2", "h3", "h4", "h5", "h6", "li", "pre", "blockquote", "figure", "table", "dl"):
+                blocks.append("")
+            return
+
+        for child in node.children:
+            process_node(child)
+
+    try:
+        soup = BeautifulSoup(content_html, "lxml")
+        root = soup.find("div", class_="rich_media_content") or soup.body or soup
+        for child in root.children:
+            process_node(child)
+
+        merged: list[str] = []
+        empty_count = 0
+        for b in blocks:
+            if b == "":
+                empty_count += 1
+                if empty_count <= 2:
+                    merged.append(b)
+            else:
+                empty_count = 0
+                merged.append(b)
+
+        body = "\n".join(merged).strip()
+
+        if not img_index:
+            return body, "none"
+
+        return body, "inline"
+
+    except Exception:
+        return "", "fallback"
+
+
+def _build_markdown_content(article: dict, article_url: str, include_images: bool = True) -> tuple:
+    """
+    构建带 frontmatter 的 Markdown 正文。
+
+    返回 (content_markdown, image_render_mode)。
+    image_render_mode:
+      inline   — 图片按 DOM 顺序插入正文
+      none     — 无图片 / include_images=false
+      appendix — 使用旧逻辑，图片集中末尾
+      fallback — HTML 解析失败，回退旧逻辑
+    """
     title = (article.get("title") or "").strip()
     author = (article.get("author") or "").strip()
     publish_time = (article.get("publish_time") or "").strip()
     content_text = article.get("content") or ""
+    content_html = article.get("content_html") or ""
     images = article.get("images") or []
     created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    # 尝试 HTML 原位插入
+    image_render_mode = "appendix"
+    body = content_text
+
+    if include_images and content_html.strip():
+        md_body, mode = _build_inline_markdown_from_html(content_html, images)
+        if md_body.strip():
+            body = md_body
+            image_render_mode = mode
+
+    if not include_images:
+        body = content_text
+        image_render_mode = "none"
 
     lines = ["---"]
     lines.append(f'title: "{title}"')
@@ -319,9 +447,10 @@ def _build_markdown_content(article: dict, article_url: str, include_images: boo
     lines.append(f"> 发布时间：{publish_time}  ")
     lines.append(f"> 原文链接：{article_url}  ")
     lines.append("")
-    lines.append(content_text)
+    lines.append(body)
 
-    if include_images and images:
+    # appendix 模式：末尾追加图片列表
+    if image_render_mode == "appendix" and include_images and images:
         lines.append("")
         lines.append("## 图片")
         lines.append("")
@@ -329,7 +458,7 @@ def _build_markdown_content(article: dict, article_url: str, include_images: boo
             lines.append(f"![图片{i}]({img_url})")
             lines.append("")
 
-    return "\n".join(lines)
+    return "\n".join(lines), image_render_mode
 
 
 def _error_response(article_url: str, error_code: str, error_message: str) -> str:
@@ -350,6 +479,7 @@ def _error_response(article_url: str, error_code: str, error_message: str) -> st
         "error_message": error_message,
         "raw_length": 0,
         "markdown_length": 0,
+        "image_render_mode": "appendix",
         "write_to_file": False,
         "original_backup_file": "",
         "sha256": "",
@@ -814,7 +944,7 @@ async def extract_wechat_article_to_markdown(
                 "文章正文解析失败，无法从页面提取有效内容"
             )
 
-        content_markdown = _build_markdown_content(article, article_url, input.include_images)
+        content_markdown, image_render_mode = _build_markdown_content(article, article_url, input.include_images)
 
         # P1：写文件逻辑
         original_backup_file = ""
@@ -858,6 +988,7 @@ async def extract_wechat_article_to_markdown(
             "tags_suggestion": [],
             "error_code": "",
             "error_message": "",
+            "image_render_mode": image_render_mode,
             "raw_length": len(content_text),
             "markdown_length": len(content_markdown),
             "write_to_file": write_to_file,

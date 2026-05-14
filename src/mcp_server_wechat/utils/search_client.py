@@ -187,10 +187,13 @@ class SogouWeChatSearchClient:
                 # 移除脚本和样式
                 for script in content_elem(["script", "style"]):
                     script.decompose()
-                
+
+                # 保留处理后的 HTML（用于图片原位插入的 Markdown 生成）
+                content_html = str(content_elem)
+
                 # 获取纯文本内容
                 content = content_elem.get_text(separator='\n', strip=True)
-                
+
                 # 提取图片链接
                 images = []
                 img_tags = content_elem.find_all('img')
@@ -200,6 +203,7 @@ class SogouWeChatSearchClient:
                         images.append(src)
             else:
                 content = "无法获取文章内容"
+                content_html = ""
                 images = []
             
             # 估算字数和阅读时间
@@ -211,6 +215,7 @@ class SogouWeChatSearchClient:
                 "author": author,
                 "publish_time": publish_time,
                 "content": content,
+                "content_html": content_html,
                 "url": url,
                 "images": images,
                 "word_count": word_count,
