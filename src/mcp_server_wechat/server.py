@@ -7,6 +7,7 @@
 import os
 import sys
 import json
+import re
 import hashlib
 from pathlib import Path
 from datetime import datetime
@@ -293,102 +294,232 @@ def _validate_wechat_url(article_url: str) -> tuple:
     return True, "", ""
 
 
+def _preprocess_wechat_html(content_html: str) -> str:
+    """
+    预处理微信正文 HTML：将 data-src 等微信特有属性规范化为标准属性，
+    以便 markdownify 能正确识别图片。
+    同时处理微信代码块的特殊结构，确保换行和缩进保留。
+    """
+    from bs4 import BeautifulSoup, Tag
+
+    soup = BeautifulSoup(content_html, "lxml")
+    root = soup.find("div", class_="rich_media_content") or soup.body or soup
+
+    # 移除 script / style
+    for tag in root.find_all(["script", "style"]):
+        tag.decompose()
+
+    # 微信图片使用 data-src 而非 src，将其规范化
+    for img in root.find_all("img"):
+        data_src = img.get("data-src") or img.get("data-original") or ""
+        if data_src:
+            img["src"] = data_src
+
+    # 微信代码块修复1：<pre> 内多个 <code> 标签之间插入换行
+    # 微信用 <pre class="code-snippet__js"><code>line1</code><code>line2</code></pre>
+    # markdownify 会把多个 <code> 的文本直接拼接丢换行
+    # 修复：在每个 <code> 后面追加一个换行文本节点
+    for pre in root.find_all("pre"):
+        codes = pre.find_all("code")
+        if len(codes) > 1:
+            for code in codes[:-1]:
+                code.append(soup.new_string("\n"))
+
+    # 微信代码块修复2：将 <section> 模拟的代码块转为标准 <pre> 标签
+    # 部分微信文章不用 <pre>，而是用 <section style="background-color: #f6f7f9; ...">
+    _CODE_BG_COLORS = ["#f6f7f9", "#f5f5f5", "#f7f7f7", "#f0f0f0", "#fafafa"]
+
+    def _is_code_block_section(el: Tag) -> bool:
+        if el.name != "section":
+            return False
+        style = (el.get("style") or "").lower().replace(" ", "")
+        if any(bg.replace(" ", "") in style for bg in _CODE_BG_COLORS):
+            return True
+        if "white-space:pre" in style or "white-space:pre-wrap" in style:
+            return True
+        return False
+
+    code_sections = root.find_all(_is_code_block_section)
+    for sec in code_sections:
+        for br in sec.find_all("br"):
+            br.replace_with("\n")
+        text = sec.get_text()
+        text = text.strip("\n")
+        pre = soup.new_tag("pre")
+        pre.string = text
+        sec.replace_with(pre)
+
+    return str(root)
+
+
+def _postprocess_markdown(body: str) -> str:
+    """
+    后处理 markdownify 输出：清理微信文章特有的格式问题。
+    """
+    import re
+
+    # 1. 移除微信 tracking / spacer / 1x1 等无效图片
+    lines = body.split("\n")
+    cleaned = []
+    for line in lines:
+        # 匹配 ![...](url) 格式的图片行
+        m = re.match(r"^!\[.*?\]\((.*?)\)\s*$", line.strip())
+        if m:
+            url = m.group(1)
+            low = url.lower()
+            if "base64" in url:
+                continue
+            if any(x in low for x in ("tracking", "spacer", "1x1", "px.png")):
+                continue
+        cleaned.append(line)
+    body = "\n".join(cleaned)
+
+    # 2. 去重重复图片（同一 URL 只保留第一次出现）
+    seen_urls: set = set()
+    lines = body.split("\n")
+    deduped = []
+    for line in lines:
+        m = re.match(r"^!\[.*?\]\((.*?)\)\s*$", line.strip())
+        if m:
+            url = m.group(1)
+            if url in seen_urls:
+                continue
+            seen_urls.add(url)
+        deduped.append(line)
+    body = "\n".join(deduped)
+
+    # 3. 压缩连续空行（最多保留 2 行）
+    lines = body.split("\n")
+    merged = []
+    empty_count = 0
+    for line in lines:
+        if line.strip() == "":
+            empty_count += 1
+            if empty_count <= 2:
+                merged.append(line)
+        else:
+            empty_count = 0
+            merged.append(line)
+    body = "\n".join(merged)
+
+    # 4. 清理 markdownify 可能产生的空链接 [text]()
+    body = re.sub(r"\[([^\]]*)\]\(\s*\)", r"\1", body)
+
+    # 5. 修复微信伪列表：将 • 开头/分隔的列表项转为标准 Markdown 列表
+    # 微信用 <span>•</span> + <br> 模拟列表，markdownify 会将多个 • 压到同一行
+    # 策略：在非代码块区域，将 • 替换为换行 + "- "，实现列表拆分
+    def _fix_bullet_lines(text: str) -> str:
+        # 先将 "•" 替换为换行+列表标记，但不在代码块内操作
+        parts = []
+        in_code = False
+        for line in text.split("\n"):
+            if line.strip().startswith("```"):
+                in_code = not in_code
+                parts.append(line)
+                continue
+            if in_code:
+                parts.append(line)
+                continue
+            # 非代码块：将行内多个 • 分隔的列表项拆成多行
+            # 匹配 • 开头或中间的 •（前面不是 • 的）
+            if "•" in line:
+                # 将 • 替换为换行 + 列表标记
+                # 先处理行首的 •
+                line = re.sub(r"^(\s*)•\s*", r"\1- ", line)
+                # 再处理行中的 •（前面不是换行的）
+                line = re.sub(r"(?<=\S)•\s*", "\n- ", line)
+                # 也处理行中独立 •（前面是空格或括号等）
+                line = re.sub(r"(\s)•\s*", r"\1\n- ", line)
+            parts.append(line)
+        return "\n".join(parts)
+
+    body = _fix_bullet_lines(body)
+
+    # 6. 修复代码块中被压成单行的 ASCII 字符画（兜底逻辑）
+    # 预处理阶段已将微信 section 代码块转为 <pre>，此处仅做兜底
+    _BOX_CHARS = set("─│┌┐└┘┤├┬┴┼═║╔╗╚╝╠╣╦╩╬▶▼◄►←→↑↓")
+
+    def _fix_ascii_art_line(line: str) -> str:
+        box_count = sum(1 for c in line if c in _BOX_CHARS)
+        if box_count < 3 or len(line) < 120:
+            return line
+        # 策略：按连续多个空格(>=4)后的 box-drawing 字符位置拆行
+        normalized = line.replace("\u00a0", " ")
+        segments = re.split(r"(?<=\S) {4,}(?=[ ┌│├└┬┴└┘═])", normalized)
+        if len(segments) > 1:
+            return "\n".join(s.rstrip() for s in segments)
+        return line
+
+    def _fix_code_block(block: str) -> str:
+        lines = block.split("\n")
+        fixed = []
+        for line in lines:
+            fixed.append(_fix_ascii_art_line(line))
+        return "\n".join(fixed)
+
+    result_parts = []
+    in_code = False
+    code_buffer = []
+    for line in body.split("\n"):
+        if line.strip().startswith("```"):
+            if in_code:
+                code_buffer.append(line)
+                result_parts.append(_fix_code_block("\n".join(code_buffer)))
+                code_buffer = []
+                in_code = False
+            else:
+                if code_buffer:
+                    result_parts.append("\n".join(code_buffer))
+                    code_buffer = []
+                code_buffer = [line]
+                in_code = True
+        elif in_code:
+            code_buffer.append(line)
+        else:
+            result_parts.append(line)
+    if code_buffer:
+        result_parts.append("\n".join(code_buffer))
+    body = "\n".join(result_parts)
+
+    return body.strip()
+
+
 def _build_inline_markdown_from_html(content_html: str, images: list) -> tuple:
     """
-    将微信正文 HTML 按 DOM 顺序转为 Markdown，图片原位插入。
+    将微信正文 HTML 转为 Markdown，图片原位插入。
+
+    使用 markdownify 做主转换，保留图片去重/过滤逻辑。
 
     返回 (markdown_body, mode)。
     """
     from bs4 import BeautifulSoup
-
-    img_index = 0
-    seen_urls: set = set()
-    blocks: list[str] = []
-
-    def process_node(node) -> None:
-        nonlocal img_index
-        if isinstance(node, str):
-            text = node.strip()
-            if text:
-                blocks.append(text)
-            return
-
-        name = node.name
-        if name is None:
-            if node.string and node.string.strip():
-                blocks.append(node.string.strip())
-            return
-
-        if name in ("script", "style"):
-            return
-
-        if name == "br":
-            blocks.append("")
-            return
-
-        if name == "img":
-            src = node.get("data-src") or node.get("data-original") or node.get("src") or ""
-            if not src:
-                return
-            if "base64" in src:
-                return
-            low = src.lower()
-            if any(x in low for x in ("tracking", "spacer", "1x1", "px.png")):
-                return
-            if src in seen_urls:
-                return
-            seen_urls.add(src)
-            img_index += 1
-            blocks.append(f"![图片{img_index}]({src})")
-            return
-
-        if name in ("blockquote",):
-            child_blocks: list[str] = []
-            for child in node.children:
-                if isinstance(child, str):
-                    t = child.strip()
-                    if t:
-                        child_blocks.append(t)
-                elif child.name not in ("script", "style"):
-                    for cc in child.children:
-                        t = "".join(c.strip() for c in cc.strings if c.strip()) if cc.strings else ""
-                        if t:
-                            child_blocks.append(t)
-            if child_blocks:
-                for cb in child_blocks:
-                    blocks.append(f"> {cb}")
-            return
-
-        if name in ("p", "div", "section", "h1", "h2", "h3", "h4", "h5", "h6", "li", "ul", "ol", "pre", "code", "figure", "figcaption", "span", "em", "strong", "b", "i", "u", "a", "td", "th", "tr", "table", "tbody", "thead", "dl", "dt", "dd"):
-            for child in node.children:
-                process_node(child)
-            if name in ("p", "div", "section", "h1", "h2", "h3", "h4", "h5", "h6", "li", "pre", "blockquote", "figure", "table", "dl"):
-                blocks.append("")
-            return
-
-        for child in node.children:
-            process_node(child)
+    from markdownify import markdownify as md, MarkdownConverter
 
     try:
-        soup = BeautifulSoup(content_html, "lxml")
-        root = soup.find("div", class_="rich_media_content") or soup.body or soup
-        for child in root.children:
-            process_node(child)
+        # 预处理：规范化微信图片属性
+        preprocessed = _preprocess_wechat_html(content_html)
 
-        merged: list[str] = []
-        empty_count = 0
-        for b in blocks:
-            if b == "":
-                empty_count += 1
-                if empty_count <= 2:
-                    merged.append(b)
-            else:
-                empty_count = 0
-                merged.append(b)
+        # 使用 markdownify 转换
+        # strip: 产生干净的文档片段而非完整 HTML 文档
+        # heading_style: ATX 风格 (# 标题)
+        # bullets: 使用 - 作为无序列表前缀
+        body = md(
+            preprocessed,
+            strip=["script", "style"],
+            heading_style="ATX",
+            bullets="-",
+            code_language="",
+        )
 
-        body = "\n".join(merged).strip()
+        # 后处理：去重、过滤、清理
+        body = _postprocess_markdown(body)
 
-        if not img_index:
+        if not body.strip():
+            return "", "fallback"
+
+        # 检查是否有图片
+        has_images = bool(re.search(r"!\[.*?\]\(.*?\)", body))
+        if not has_images:
             return body, "none"
 
         return body, "inline"
